@@ -17,6 +17,12 @@ export type LeadProfile = {
 	inMetro?: boolean;
 	refusedContact?: boolean;
 	notes?: string;
+	/** They answered the budget question with "no budget" / "any" / "flexible". Set from evidence only. */
+	budgetOpen?: boolean;
+	/** They answered the timeline question with "whenever" / "no rush" / "any". Set from evidence only. */
+	timelineOpen?: boolean;
+	/** They answered the area question with "anywhere" / "any". Set from evidence only. */
+	areaOpen?: boolean;
 };
 
 export type Booking = {
@@ -33,6 +39,12 @@ export type LeadState = {
 	booking?: Booking;
 	lastCalendarError?: string;
 	idleNudge?: string;
+	/** Why this session was moved to the larger model. Sticky until reset. */
+	escalationReason?: string;
+	/** Why an agent should look at this ticket (a subset of escalation reasons). */
+	agentAlert?: string;
+	/** The lead asked for a person; an agent should call them back. */
+	callbackRequested?: boolean;
 };
 
 export type CalendarSlot = {
@@ -51,6 +63,9 @@ export type LeadSummary = {
 	neighborhood?: string;
 	booking?: Booking;
 	unqualifiedReason?: string;
+	areaOpen?: boolean;
+	agentAlert?: string;
+	callbackRequested?: boolean;
 	updatedAt: string;
 };
 

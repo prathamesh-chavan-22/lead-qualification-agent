@@ -23,7 +23,9 @@ describe("inServiceArea", () => {
 	it("leaves unknown places undecided instead of rejecting", () => {
 		expect(inServiceArea("West Lake Hills")).toBe(true);
 		expect(inServiceArea("Manor")).toBe(null);
-		expect(inServiceArea("Austin")).toBe(null);
+		expect(inServiceArea("Austin")).toBe(true);
+		expect(inServiceArea("Leander")).toBe(true);
+		expect(inServiceArea("Austin, but Dallas suburbs too")).toBe(false);
 	});
 });
 
@@ -85,5 +87,42 @@ describe("nextAsk", () => {
 				budgetUsd: 400_000,
 			}),
 		).toMatch(/financing/i);
+	});
+});
+
+describe("open answers", () => {
+	const openBuyer = {
+		name: "Sam",
+		email: "sam@example.com",
+		intent: "buy" as const,
+		areaOpen: true,
+		timelineOpen: true,
+		budgetOpen: true,
+	};
+
+	it("qualifies a buyer who answered any / whenever / no budget (option A)", () => {
+		expect(evaluateQualification(openBuyer)).toEqual({ status: "qualified", missing: [] });
+	});
+
+	it("never asks an open field again", () => {
+		expect(nextAsk({ intent: "buy", areaOpen: true })).toMatch(/timeline/i);
+		expect(nextAsk({ intent: "buy", areaOpen: true, timelineOpen: true })).toMatch(/budget/i);
+		expect(
+			nextAsk({ intent: "buy", areaOpen: true, timelineOpen: true, budgetOpen: true }),
+		).toMatch(/financing/i);
+	});
+
+	it("skips the metro check when the area is open", () => {
+		expect(nextAsk({ intent: "buy", neighborhood: "any", areaOpen: true })).toMatch(/timeline/i);
+	});
+
+	it("still applies the floor when a number is given after all", () => {
+		expect(evaluateQualification({ ...openBuyer, budgetUsd: 100_000 }).status).toBe("unqualified");
+	});
+
+	it("still rejects a named out-of-area city", () => {
+		expect(evaluateQualification({ ...openBuyer, neighborhood: "Dallas" }).status).toBe(
+			"unqualified",
+		);
 	});
 });

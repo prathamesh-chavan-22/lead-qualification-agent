@@ -3,6 +3,8 @@ import type { OnChatMessageOptions } from "@cloudflare/ai-chat";
 import { callable, getAgentByName } from "agents";
 import {
 	convertToModelMessages,
+	createUIMessageStream,
+	createUIMessageStreamResponse,
 	stepCountIs,
 	streamText,
 	tool,
@@ -11,11 +13,15 @@ import { createWorkersAI } from "workers-ai-provider";
 import { z } from "zod";
 import { emptyLeadState, type LeadProfile, type LeadState } from "../shared/types";
 import { formatAustinRange } from "../shared/datetime";
+import { stripToolLeakage } from "../shared/sanitize";
 import { evaluateQualification, nextAsk } from "./qualify";
 import { collectEvidence, groundedPatch, scrubInferredFields } from "./ground";
+import { AGENT_ALERT_REASONS, asksForHuman, pickDeskModel } from "./route";
+import { calendarForLead } from "../shared/workspace";
 
 const IDLE_NUDGE_SECONDS = 90;
-const DESK_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+/** Tool steps allowed per turn before the model must answer in words. */
+const MAX_TOOL_STEPS = 3;
 
 const SYSTEM_PROMPT = `You are Maya, intake coordinator for Northside Realty in Austin. You talk like a person at a desk, not a web form.
 
@@ -35,6 +41,7 @@ Workflow:
 5. Book only when evaluateQualification returns qualified.
 6. If unqualified, call flagUnqualified and stop.
 7. They can also lock a time from the showing ticket; if status is booked, just confirm.
+8. Never promise emails, texts or calendar invites; nothing is sent automatically. After booking, say they can download the calendar file (.ics) from the ticket.
 
 File discipline:
 - saveLeadProfile only for fields they just stated. Omit everything else.
@@ -44,6 +51,7 @@ File discipline:
 Service area: Austin metro neighborhoods (East Austin, Hyde Park, Mueller, South Congress, Round Rock, Pflugerville, Cedar Park, and nearby). If the area is unfamiliar, ask whether it is Austin metro — do not guess out-of-area unless they name another city.
 No rentals or commercial. Buyers: ≤6 months and ≥$250k. Sellers: own the home, in-area, ≤12 months.
 Pre-approval is optional; cash is fine. Save financing only when they mention it.
+"Any", "anywhere", "whenever", "no budget" or "no preference" is a real answer. The desk records it on the ticket as open. Acknowledge it and move to the next question; never ask that field again and never turn it into a number.
 
 Markdown: **bold** names, areas, budgets, and booked times. Use a bullet list only for calendar slots. Never wrap the whole reply in a code fence. Finish every sentence.`;
 
@@ -76,8 +84,9 @@ function compactProfile(profile: LeadProfile): string {
 		["intent", profile.intent],
 		["neighborhood", profile.neighborhood],
 		["inMetro", profile.inMetro === undefined ? undefined : String(profile.inMetro)],
-		["timelineMonths", profile.timelineMonths?.toString()],
-		["budgetUsd", profile.budgetUsd?.toString()],
+		["areaOpen", profile.areaOpen ? "any area (answered)" : undefined],
+		["timelineMonths", profile.timelineMonths?.toString() ?? (profile.timelineOpen ? "open (answered)" : undefined)],
+		["budgetUsd", profile.budgetUsd?.toString() ?? (profile.budgetOpen ? "open, no set budget (answered)" : undefined)],
 		["financing", profile.financing],
 		["ownsProperty", profile.ownsProperty === undefined ? undefined : String(profile.ownsProperty)],
 	].filter(([, value]) => value);
@@ -91,6 +100,11 @@ function logDesk(event: string, detail: Record<string, unknown>) {
 
 export class LeadAgent extends AIChatAgent<Env, LeadState> {
 	initialState: LeadState = emptyLeadState();
+
+	/** This lead's workspace calendar (per-visitor demo isolation). */
+	private calendar() {
+		return getAgentByName(this.env.OfficeCalendar, calendarForLead(this.name));
+	}
 
 	private mergeProfile(patch: LeadProfile): LeadProfile {
 		return {
@@ -108,15 +122,27 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 
 	private async syncDesk() {
 		try {
-			const calendar = await getAgentByName(this.env.OfficeCalendar, "northside");
+			const calendar = await this.calendar();
+			const blank =
+				this.state.status === "intake" &&
+				!this.state.booking &&
+				Object.keys(this.state.profile).length === 0;
+			if (blank) {
+				// A cleared or untouched ticket is not an inquiry; keep it off the Desk.
+				await calendar.removeLead({ id: this.name });
+				return;
+			}
 			await calendar.upsertLead({
 				id: this.name,
 				status: this.state.status,
 				name: this.state.profile.name,
 				intent: this.state.profile.intent,
 				neighborhood: this.state.profile.neighborhood,
+				areaOpen: this.state.profile.areaOpen,
 				booking: this.state.booking,
 				unqualifiedReason: this.state.unqualifiedReason,
+				agentAlert: this.state.agentAlert,
+				callbackRequested: this.state.callbackRequested,
 				updatedAt: new Date().toISOString(),
 			});
 		} catch (error) {
@@ -141,6 +167,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 
 	async nudgeIfIdle() {
 		if (this.state.status !== "intake" && this.state.status !== "qualified") return;
+		if (this.state.callbackRequested) return;
 		await this.persist({
 			...this.state,
 			idleNudge: "Still at the desk if you want to finish this ticket.",
@@ -166,7 +193,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 
 	private async fetchOpenBoard(): Promise<Array<{ slotId: string; label: string }>> {
 		try {
-			const calendar = await getAgentByName(this.env.OfficeCalendar, "northside");
+			const calendar = await this.calendar();
 			const slots = await calendar.listSlots();
 			return slots
 				.filter((slot) => !slot.booked)
@@ -232,8 +259,20 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 		await this.writeProfile(this.mergeProfile(parsed.data));
 	}
 
-	private turnInstructions(): string {
+	/** The next intake question for tool results; none while a callback is pending (no more intake). */
+	private toolNextAsk(): string | undefined {
+		return this.state.callbackRequested ? undefined : nextAsk(this.state.profile);
+	}
+
+	private turnInstructions(handoff: boolean): string {
 		const ask = nextAsk(this.state.profile);
+		if (handoff) {
+			const reach = this.state.profile.email || this.state.profile.phone;
+			if (!reach) {
+				return "They asked for a person. Say an agent will call them back shortly and ask ONLY for the best phone or email. No other questions.";
+			}
+			return "An agent is calling them back (contact is on file). Confirm that briefly and answer anything they ask. Do not ask intake questions or offer times unless they ask to book.";
+		}
 		if (this.state.status === "booked") {
 			return "Ticket is booked. Confirm the time. Do not ask qualifying questions.";
 		}
@@ -244,7 +283,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 			return "They went quiet. One short check-in, then ask only the next missing field.";
 		}
 		if (this.state.status === "qualified" || !ask) {
-			return "File is complete. Call listAvailableSlots, then offer 3–5 Board times using those exact labels. Never invent times or write placeholder copy.";
+			return "File is complete and the desk rules say QUALIFIED. Open answers (any area, no budget, flexible timeline) are complete answers: never ask for more detail on them or say you need a clearer budget or timeline. If they picked a time, call bookConsult with its slotId. Otherwise call listAvailableSlots, then offer 3–5 Board times using those exact labels. Never invent times or write placeholder copy.";
 		}
 		return `Ask ONLY this (paraphrase, do not add others): ${ask}`;
 	}
@@ -262,7 +301,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 			return { ok: false as const, reason };
 		}
 		const name = this.state.profile.name ?? "Inbound lead";
-		const calendar = await getAgentByName(this.env.OfficeCalendar, "northside");
+		const calendar = await this.calendar();
 		const booked = await calendar.bookSlot({ slotId, leadName: name });
 		if (!booked.ok) {
 			logDesk("book_failed", { lead: this.name, slotId, reason: booked.reason });
@@ -290,7 +329,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 			return { ok: false as const, reason: "Nothing is on the calendar to move." };
 		}
 		const name = this.state.profile.name ?? "Inbound lead";
-		const calendar = await getAgentByName(this.env.OfficeCalendar, "northside");
+		const calendar = await this.calendar();
 		const moved = await calendar.rescheduleSlot({
 			fromSlotId: this.state.booking.slotId,
 			toSlotId: slotId,
@@ -338,7 +377,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 		if (!this.state.booking) {
 			return { ok: false as const, reason: "No consult is on hold." };
 		}
-		const calendar = await getAgentByName(this.env.OfficeCalendar, "northside");
+		const calendar = await this.calendar();
 		const released = await calendar.releaseSlot({ slotId: this.state.booking.slotId });
 		if (!released.ok) {
 			await this.persist({ ...this.state, lastCalendarError: released.reason });
@@ -361,7 +400,7 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 	@callable()
 	async resetIntake() {
 		if (this.state.booking) {
-			const calendar = await getAgentByName(this.env.OfficeCalendar, "northside");
+			const calendar = await this.calendar();
 			await calendar.releaseSlot({ slotId: this.state.booking.slotId });
 		}
 		await this.cancelIdleNudge();
@@ -373,8 +412,39 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 	async onChatMessage(_onFinish?: unknown, options?: OnChatMessageOptions) {
 		await this.seedFromBody(options?.body);
 		await this.writeProfile(scrubInferredFields(this.state.profile, this.evidenceText()));
-		await this.armIdleNudge();
-		const workersai = createWorkersAI({ binding: this.env.AI });
+		// The idle clock starts after Maya answers, not while the lead is waiting on her.
+		await this.cancelIdleNudge();
+		const evidence = this.evidenceText();
+		const route = pickDeskModel({
+			latestUser: evidence.latestUser,
+			userTurns: evidence.turns?.length ?? 0,
+			status: this.state.status,
+			calendarError: this.state.lastCalendarError,
+			escalationReason: this.state.escalationReason,
+		});
+		// Once they ask for a person, the handoff holds for the rest of the chat.
+		const callbackRequested = this.state.callbackRequested || asksForHuman(evidence.latestUser);
+		const handoff = Boolean(callbackRequested);
+		// Model choice reasons stay internal; only the ones an agent should act on reach the ticket.
+		const agentAlert =
+			route.reason && AGENT_ALERT_REASONS.has(route.reason) ? route.reason : this.state.agentAlert;
+		if (
+			route.reason !== this.state.escalationReason ||
+			callbackRequested !== Boolean(this.state.callbackRequested) ||
+			agentAlert !== this.state.agentAlert
+		) {
+			await this.persist({
+				...this.state,
+				escalationReason: route.reason,
+				agentAlert,
+				callbackRequested: callbackRequested || undefined,
+			});
+		}
+		if (handoff) await this.cancelIdleNudge();
+		// MODEL_OVERRIDE (a wrangler var) pins every turn to one model, for side-by-side evals.
+		const model = (this.env as Env & { MODEL_OVERRIDE?: string }).MODEL_OVERRIDE || route.model;
+		const startedAt = Date.now();
+		logDesk("route", { lead: this.name, model, reason: route.reason });
 		const board = await this.fetchOpenBoard();
 		const boardBlock =
 			board.length > 0
@@ -385,7 +455,17 @@ export class LeadAgent extends AIChatAgent<Env, LeadState> {
 		let listedSlots = false;
 
 		const result = streamText({
-			model: workersai(DESK_MODEL),
+			model: createWorkersAI({ binding: this.env.AI })(model),
+			onFinish: ({ totalUsage, steps }) => {
+				logDesk("usage", {
+					lead: this.name,
+					model,
+					inputTokens: totalUsage.inputTokens,
+					outputTokens: totalUsage.outputTokens,
+					steps: steps.length,
+					ms: Date.now() - startedAt,
+				});
+			},
 			maxOutputTokens: 1024,
 			system: `${SYSTEM_PROMPT}
 
@@ -393,11 +473,15 @@ Ticket so far: ${compactProfile(this.state.profile)}
 Status: ${this.state.status}
 ${this.state.lastCalendarError ? `Calendar: ${this.state.lastCalendarError}` : ""}
 ${boardBlock}
-${this.turnInstructions()}`,
+${this.turnInstructions(handoff)}`,
 			messages: await convertToModelMessages(this.messages),
-			stopWhen: stepCountIs(8),
-			prepareStep: () => {
-				if (this.state.status === "qualified" && !listedSlots) {
+			stopWhen: stepCountIs(6),
+			prepareStep: ({ stepNumber }) => {
+				// After a few tool steps, make the model talk: tool-only turns read as Maya going silent.
+				if (stepNumber >= MAX_TOOL_STEPS) {
+					return { toolChoice: "none" as const };
+				}
+				if (this.state.status === "qualified" && !listedSlots && !handoff) {
 					return {
 						toolChoice: { type: "tool" as const, toolName: "listAvailableSlots" },
 						activeTools: [
@@ -421,7 +505,7 @@ ${this.turnInstructions()}`,
 						return {
 							ok: true,
 							profile: this.state.profile,
-							nextAsk: nextAsk(this.state.profile),
+							nextAsk: this.toolNextAsk(),
 							status: this.state.status,
 						};
 					},
@@ -437,11 +521,13 @@ ${this.turnInstructions()}`,
 						const verdict = evaluateQualification(this.state.profile);
 						return {
 							...verdict,
-							nextAsk: nextAsk(this.state.profile),
+							nextAsk: this.toolNextAsk(),
 							note:
 								this.state.status === "booked"
 									? "Already booked."
-									: nextAsk(this.state.profile)
+									: this.state.callbackRequested
+										? "An agent is calling them back. Do not ask intake questions."
+										: this.toolNextAsk()
 										? "Still collecting. Ask only nextAsk."
 										: undefined,
 						};
@@ -495,10 +581,22 @@ ${this.turnInstructions()}`,
 						if (this.state.status === "booked") {
 							return { ok: false, reason: "This lead already has a booked consult." };
 						}
+						// The desk rules decide qualification; the model cannot turn away a lead they accept
+						// (it used to reject "no budget" / "not sure" buyers on its own).
+						const verdict = evaluateQualification(this.state.profile);
+						if (verdict.status !== "unqualified") {
+							logDesk("flag_refused", { lead: this.name, reason, status: verdict.status });
+							return {
+								ok: false,
+								status: verdict.status,
+								note: "Desk rules do not disqualify this lead. Open or unsure answers are fine. Do not turn them away; ask only nextAsk.",
+								nextAsk: this.toolNextAsk(),
+							};
+						}
 						await this.persist({
 							...this.state,
 							status: "unqualified",
-							unqualifiedReason: reason,
+							unqualifiedReason: verdict.reason ?? reason,
 							missing: [],
 							idleNudge: undefined,
 						});
@@ -510,6 +608,55 @@ ${this.turnInstructions()}`,
 			},
 		});
 
-		return result.toUIMessageStreamResponse();
+		const stream = createUIMessageStream({
+			execute: async ({ writer }) => {
+				let spoke = "";
+				for await (const chunk of result.toUIMessageStream({ sendFinish: false })) {
+					if (chunk.type === "text-delta") spoke += chunk.delta;
+					writer.write(chunk);
+				}
+				// Every turn ends with words from Maya, even if the model stopped on a tool call.
+				if (!stripToolLeakage(spoke)) {
+					const id = crypto.randomUUID();
+					const text = await this.fallbackReply();
+					writer.write({ type: "text-start", id });
+					writer.write({ type: "text-delta", id, delta: text });
+					writer.write({ type: "text-end", id });
+					logDesk("fallback_reply", { lead: this.name, model, status: this.state.status });
+				}
+				writer.write({ type: "finish" });
+				await this.armIdleNudge();
+			},
+			onError: (error) => {
+				logDesk("stream_failed", { lead: this.name, model, error: String(error) });
+				return "Sorry, the desk hiccuped. Could you say that again?";
+			},
+		});
+		return createUIMessageStreamResponse({ stream });
+	}
+
+	/** Deterministic reply from the ticket, used when the model produced no text this turn. */
+	private async fallbackReply(): Promise<string> {
+		const { status, profile, booking, unqualifiedReason, callbackRequested } = this.state;
+		if (status === "booked" && booking) {
+			return `You're on the board for **${formatAustinRange(booking.startsAt, booking.endsAt)}**. See you then!`;
+		}
+		if (status === "unqualified") {
+			return `Thanks for reaching out. ${unqualifiedReason ?? "This one is outside what our desk handles."} I'm sorry we can't help with it.`;
+		}
+		if (callbackRequested) {
+			return profile.email || profile.phone
+				? "Thanks. An agent will call you back shortly."
+				: "An agent will call you back shortly. What's the best phone or email to reach you?";
+		}
+		if (status === "qualified") {
+			const board = await this.fetchOpenBoard();
+			if (board.length === 0) return "You're all set on my end, but the board is full this week. An agent will reach out with times.";
+			return `You're all set on my end. Here are open times:\n${board
+				.slice(0, 4)
+				.map((slot) => `- **${slot.label}**`)
+				.join("\n")}\n\nWhich works for you?`;
+		}
+		return `Got it. ${nextAsk(profile) ?? "Anything else I should know?"}`;
 	}
 }

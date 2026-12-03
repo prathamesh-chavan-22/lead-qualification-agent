@@ -2,8 +2,7 @@ import { useMemo, useState } from "react";
 import { useAgent } from "agents/react";
 import type { CalendarState, LeadStatus } from "../shared/types";
 import { formatAustinRange } from "./format";
-
-const SESSION_KEY = "northside-lead-session";
+import { openSession, workspaceCalendar } from "./session";
 
 function stampClass(status: LeadStatus): string {
 	if (status === "unqualified") return "no";
@@ -20,7 +19,7 @@ export function Desk() {
 
 	useAgent<CalendarState>({
 		agent: "OfficeCalendar",
-		name: "northside",
+		name: workspaceCalendar(),
 		onStateUpdate: (state) =>
 			setCalendar({
 				seeded: state.seeded,
@@ -37,7 +36,7 @@ export function Desk() {
 	const held = calendar.slots.filter((slot) => slot.booked);
 
 	function openTicket(id: string) {
-		sessionStorage.setItem(SESSION_KEY, id);
+		openSession(id);
 		window.location.assign("/");
 	}
 
@@ -46,8 +45,12 @@ export function Desk() {
 			<section className="panel">
 				<p className="eyebrow">Inquiries</p>
 				{leads.length === 0 ? (
-					<p className="lede">No tickets yet. Walk-ins land here as Maya writes the file.</p>
+					<p className="lede">
+						No tickets yet. This desk is private to your browser — every inquiry you try lands
+						here as Maya writes the file.
+					</p>
 				) : (
+					<div className="pipe-wrap">
 					<table className="pipe">
 						<thead>
 							<tr>
@@ -65,9 +68,17 @@ export function Desk() {
 									<td>{lead.name ?? "Walk-in"}</td>
 									<td>
 										<span className={`pill ${stampClass(lead.status)}`}>{lead.status}</span>
+										{(lead.callbackRequested || lead.agentAlert) && (
+											<span
+												className="pill alert-pill"
+												title={lead.agentAlert ?? "callback requested"}
+											>
+												{lead.callbackRequested ? "call back" : "agent alert"}
+											</span>
+										)}
 									</td>
 									<td>{lead.intent ?? "—"}</td>
-									<td>{lead.neighborhood ?? "—"}</td>
+									<td>{lead.neighborhood ?? (lead.areaOpen ? "Any" : "—")}</td>
 									<td>
 										{lead.booking
 											? formatAustinRange(lead.booking.startsAt, lead.booking.endsAt)
@@ -82,10 +93,14 @@ export function Desk() {
 							))}
 						</tbody>
 					</table>
+					</div>
 				)}
 			</section>
 			<section className="panel">
 				<p className="eyebrow">Held on the board</p>
+				{held.length === 0 && (
+					<p className="lede">Nothing held yet. Booked consults show up here.</p>
+				)}
 				<ul className="held">
 					{held.map((slot) => (
 						<li key={slot.id}>

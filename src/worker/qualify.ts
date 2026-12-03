@@ -29,6 +29,16 @@ export const SERVICE_NEIGHBORHOODS = [
 	"south lamar",
 	"bouldin",
 	"austin metro",
+	// Plain "Austin" is in-area: asking "is Austin in the Austin metro?" kills a demo.
+	"austin",
+	"lakeway",
+	"bee cave",
+	"leander",
+	"georgetown",
+	"dripping springs",
+	"buda",
+	"kyle",
+	"hutto",
 ] as const;
 
 const OUT_OF_AREA = [
@@ -77,12 +87,13 @@ export function evaluateQualification(profile: LeadProfile): QualificationResult
 	}
 
 	if (!profile.intent) missing.push("intent (buy or sell)");
-	if (profile.timelineMonths === undefined) missing.push("timeline in months");
-	if (!profile.neighborhood) missing.push("neighborhood / area");
+	if (profile.timelineMonths === undefined && !profile.timelineOpen) missing.push("timeline in months");
+	if (!profile.neighborhood && !profile.areaOpen) missing.push("neighborhood / area");
 	if (!profile.name) missing.push("name");
 	if (!profile.email && !profile.phone) missing.push("email or phone");
 
-	if (profile.intent === "buy" && profile.budgetUsd === undefined) {
+	// Option A: an open budget ("no budget") counts as answered; the ticket flags it to confirm on the consult.
+	if (profile.intent === "buy" && profile.budgetUsd === undefined && !profile.budgetOpen) {
 		missing.push("budget");
 	}
 	if (profile.intent === "sell" && profile.ownsProperty === undefined) {
@@ -113,7 +124,7 @@ export function evaluateQualification(profile: LeadProfile): QualificationResult
 			reason: "Location is outside the Austin metro service area.",
 		};
 	}
-	if (area === null && profile.neighborhood && !profile.inMetro) {
+	if (area === null && profile.neighborhood && !profile.inMetro && !profile.areaOpen) {
 		missing.push("confirm Austin metro");
 	}
 
@@ -168,16 +179,16 @@ export function nextAsk(profile: LeadProfile): string | null {
 	if (!profile.intent) {
 		return "Are you looking to buy or sell?";
 	}
-	if (!profile.neighborhood) {
+	if (!profile.neighborhood && !profile.areaOpen) {
 		return "Which Austin neighborhood or area are you focused on?";
 	}
-	if (inServiceArea(profile.neighborhood) === null && !profile.inMetro) {
+	if (profile.neighborhood && !profile.areaOpen && inServiceArea(profile.neighborhood) === null && !profile.inMetro) {
 		return "Is that in the Austin metro? Round Rock, Pflugerville, and Cedar Park count.";
 	}
-	if (profile.timelineMonths === undefined) {
+	if (profile.timelineMonths === undefined && !profile.timelineOpen) {
 		return "What's your timeline, in months?";
 	}
-	if (profile.intent === "buy" && profile.budgetUsd === undefined) {
+	if (profile.intent === "buy" && profile.budgetUsd === undefined && !profile.budgetOpen) {
 		return "What's your budget for the home?";
 	}
 	if (profile.intent === "sell" && profile.ownsProperty === undefined) {

@@ -1,5 +1,28 @@
 export { formatAustinRange } from "../shared/datetime";
 
+function unitScale(unit: string | undefined): number {
+	const u = (unit ?? "").toLowerCase();
+	if (u === "k" || u === "thousand") return 1_000;
+	return u ? 1_000_000 : 1;
+}
+
+/**
+ * "550,000", "$550k", "1.2M", "1.2 million" → dollars. A range ("500-600k", "1 to 1.5M") gives its
+ * low end, with the shared unit applied to both sides. Undefined when there is no number.
+ */
+export function parseBudget(text: string): number | undefined {
+	const clean = text.replace(/,/g, "");
+	const unit = "(k|thousand|mm|m|million)?";
+	const range = clean.match(
+		new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${unit}\\s*(?:-|–|to)\\s*\\$?(\\d+(?:\\.\\d+)?)\\s*${unit}\\b`, "i"),
+	);
+	const match = range ?? clean.match(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${unit}\\b`, "i"));
+	if (!match) return undefined;
+	const value = Number.parseFloat(match[1]);
+	const scale = unitScale(range ? (match[2] ?? match[4]) : match[2]);
+	return Number.isFinite(value) ? Math.round(value * scale) : undefined;
+}
+
 export function formatUsd(value: number | undefined): string {
 	if (value === undefined) return "—";
 	return new Intl.NumberFormat("en-US", {

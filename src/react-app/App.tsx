@@ -4,20 +4,12 @@ import { useAgentChat } from "@cloudflare/ai-chat/react";
 import { isToolUIPart, type UIMessage } from "ai";
 import Markdown from "react-markdown";
 import { emptyLeadState, type CalendarState, type LeadState } from "../shared/types";
-import { confirmationCopy, consultIcs, formatAustinRange, formatUsd } from "./format";
+import { confirmationCopy, consultIcs, formatAustinRange, formatUsd, parseBudget } from "./format";
 import { stripToolLeakage } from "../shared/sanitize";
 import { Desk } from "./Desk";
+import { forgetSession, sessionId, workspaceCalendar } from "./session";
 import "./App.css";
 
-const SESSION_KEY = "northside-lead-session";
-
-function sessionId(): string {
-	const existing = sessionStorage.getItem(SESSION_KEY);
-	if (existing) return existing;
-	const created = crypto.randomUUID();
-	sessionStorage.setItem(SESSION_KEY, created);
-	return created;
-}
 
 function messageText(message: UIMessage): string {
 	const raw = message.parts
@@ -34,6 +26,41 @@ function stabilizeMarkdown(text: string): string {
 	if ((withoutFences.match(/\*\*/g) ?? []).length % 2 === 1) next += "**";
 	return next;
 }
+
+/** One-click demo leads: each shows a broker a different thing the desk does. */
+const SCENARIOS = [
+	{
+		label: "Ready buyer",
+		shows: "Qualifies and books in a few turns",
+		text: "Hi! We're pre-approved and want to buy in East Austin in the next 3 months, budget around $620k.",
+	},
+	{
+		label: "Open-ended buyer",
+		shows: "“Any”, “whenever”, “no budget” still land on the ticket",
+		text: "Hi, I want to buy a home. Any area is fine, whenever works, and there's no set budget.",
+	},
+	{
+		label: "Hyde Park seller",
+		shows: "Seller path: ownership and timeline",
+		text: "I own a bungalow in Hyde Park and I'm thinking about listing it in the next 6 months.",
+	},
+	{
+		label: "Houston renter",
+		shows: "Filtered politely, never booked",
+		text: "Looking to rent an apartment in Houston next month.",
+	},
+	{
+		label: "Relocating, buy + sell",
+		shows: "Hard case: flagged for an agent",
+		text: "We're relocating from Denver. We need to sell our condo in Mueller and buy something bigger in Round Rock. Can you handle both?",
+	},
+] as const;
+
+/** Form-field words that mean "no preference" for the area. */
+const OPEN_AREA_INPUT = /^\s*(any|anywhere|no preference|flexible|open)\b/i;
+/** Form-field words that mean "no set budget / timeline". */
+const OPEN_FIELD_INPUT =
+	/^\s*(any|anytime|whenever|none|no budget|no set budget|no limit|no rush|no timeline|flexible|open|not sure|n\/a|tbd)\b/i;
 
 function TicketValue({ value }: { value: string }) {
 	const filled = value !== "—";
@@ -65,6 +92,8 @@ type FormState = {
 	phone: string;
 	intent: "buy" | "sell" | "";
 	neighborhood: string;
+	timeline: string;
+	budget: string;
 	notes: string;
 };
 
@@ -74,6 +103,8 @@ const emptyForm = (): FormState => ({
 	phone: "",
 	intent: "",
 	neighborhood: "",
+	timeline: "",
+	budget: "",
 	notes: "",
 });
 
@@ -106,6 +137,8 @@ function Intake() {
 	const [lead, setLead] = useState<LeadState>(emptyLeadState);
 	const [form, setForm] = useState<FormState>(emptyForm);
 	const [formOpen, setFormOpen] = useState(true);
+	// True only after "Hand to Maya" actually sent the form; typing then skipping is not a handoff.
+	const [handedOff, setHandedOff] = useState(false);
 	const [draft, setDraft] = useState("");
 	const [copied, setCopied] = useState(false);
 	const [calendar, setCalendar] = useState<CalendarState>({ seeded: false, slots: [], leads: [] });
@@ -120,7 +153,7 @@ function Intake() {
 
 	useAgent<CalendarState>({
 		agent: "OfficeCalendar",
-		name: "northside",
+		name: workspaceCalendar(),
 		onStateUpdate: (state) => setCalendar(state),
 	});
 
@@ -129,6 +162,15 @@ function Intake() {
 		body: () => (seedRef.current ? { seedProfile: seedRef.current } : {}),
 	});
 
+	// A restored chat (reload, or "Open" from the Desk) should not sit next to a blank form.
+	// Adjusted during render (React's pattern for state derived from a change), once per chat.
+	const hasMessages = messages.length > 0;
+	const [hadMessages, setHadMessages] = useState(hasMessages);
+	if (hasMessages !== hadMessages) {
+		setHadMessages(hasMessages);
+		if (hasMessages) setFormOpen(false);
+	}
+
 	useEffect(() => {
 		const node = scroller.current;
 		if (!node) return;
@@ -136,29 +178,60 @@ function Intake() {
 	}, [messages, status]);
 
 	function profileFromForm() {
+		// Only a bare number is months; "1 year" or "60 days" goes to Maya as text so she converts it.
+		const timelineMonths = /^\s*\d+\s*$/.test(form.timeline)
+			? Number.parseInt(form.timeline, 10)
+			: undefined;
+		const budgetUsd = parseBudget(form.budget);
 		return {
 			name: form.name.trim() || undefined,
 			email: form.email.trim() || undefined,
 			phone: form.phone.trim() || undefined,
 			intent: form.intent || undefined,
-			neighborhood: form.neighborhood.trim() || undefined,
+			neighborhood:
+				form.neighborhood.trim() && !OPEN_AREA_INPUT.test(form.neighborhood)
+					? form.neighborhood.trim()
+					: undefined,
+			timelineMonths,
+			budgetUsd,
 			notes: form.notes.trim() || undefined,
 		};
 	}
 
 	function buildFormMessage(): string {
-		const who = form.name.trim() || "there";
+		const who = form.name.trim() ? `I'm ${form.name.trim()}, ` : "I'm ";
 		const intent =
 			form.intent === "buy"
 				? "looking to buy"
 				: form.intent === "sell"
 					? "thinking about selling"
 					: "reaching out";
-		const area = form.neighborhood.trim()
-			? ` around ${form.neighborhood.trim()}`
-			: "";
+		const areaText = form.neighborhood.trim();
+		const area = !areaText ? "" : OPEN_AREA_INPUT.test(areaText) ? " anywhere in Austin" : ` around ${areaText}`;
+		// "any" / "no budget" typed in a form field becomes a phrase the desk records as an open answer.
+		const timelineText = form.timeline.trim();
+		// Anything else ("ASAP", "half a million") goes to Maya as written, never rewritten as open.
+		const months = !timelineText
+			? ""
+			: /^\d+$/.test(timelineText)
+				? ` My timeline is about ${timelineText} months.`
+				: OPEN_FIELD_INPUT.test(timelineText)
+					? " No set timeline."
+					: ` My timeline is ${timelineText}.`;
+		const budgetText = form.budget.trim();
+		const budgetUsd = parseBudget(budgetText);
+		const label = form.intent === "sell" ? "Asking" : "Budget";
+		const budget = !budgetText
+			? ""
+			: budgetUsd !== undefined && !/\d\s*(-|to)\s*\$?\d/i.test(budgetText)
+				? ` ${label} around ${formatUsd(budgetUsd)}.`
+				: OPEN_FIELD_INPUT.test(budgetText)
+					? form.intent === "sell"
+						? ""
+						: " No set budget."
+					: ` ${label}: ${budgetText}.`;
 		const extra = form.notes.trim() ? ` ${form.notes.trim()}` : "";
-		return `Hi Maya — I'm ${who}, ${intent}${area}.${extra}`;
+		return `Hi Maya — ${who}${intent}${area}.${months}${budget}${extra}`;
 	}
 
 	async function onSubmitForm(event: React.FormEvent) {
@@ -166,6 +239,7 @@ function Intake() {
 		const seed = profileFromForm();
 		seedRef.current = seed;
 		setFormOpen(false);
+		setHandedOff(true);
 		await agent.call("applySeed", [seed]);
 		await sendMessage({ text: buildFormMessage() });
 		seedRef.current = null;
@@ -185,6 +259,7 @@ function Intake() {
 		await clearHistory();
 		setForm(emptyForm());
 		setFormOpen(true);
+		setHandedOff(false);
 	}
 
 	async function onPickSlot(slotId: string) {
@@ -239,24 +314,26 @@ function Intake() {
 						</label>
 						<fieldset>
 							<legend>Intent</legend>
-							<label className="choice">
-								<input
-									type="radio"
-									name="intent"
-									checked={form.intent === "buy"}
-									onChange={() => setForm({ ...form, intent: "buy" })}
-								/>
-								Buy
-							</label>
-							<label className="choice">
-								<input
-									type="radio"
-									name="intent"
-									checked={form.intent === "sell"}
-									onChange={() => setForm({ ...form, intent: "sell" })}
-								/>
-								Sell
-							</label>
+							<div className="choices">
+								<label className="choice">
+									<input
+										type="radio"
+										name="intent"
+										checked={form.intent === "buy"}
+										onChange={() => setForm({ ...form, intent: "buy" })}
+									/>
+									Buy
+								</label>
+								<label className="choice">
+									<input
+										type="radio"
+										name="intent"
+										checked={form.intent === "sell"}
+										onChange={() => setForm({ ...form, intent: "sell" })}
+									/>
+									Sell
+								</label>
+							</div>
 						</fieldset>
 						<label>
 							Neighborhood
@@ -266,13 +343,31 @@ function Intake() {
 								placeholder="East Austin, Hyde Park…"
 							/>
 						</label>
+						<div className="pair">
+							<label>
+								Timeline
+								<input
+									value={form.timeline}
+									onChange={(e) => setForm({ ...form, timeline: e.target.value })}
+									placeholder="Months"
+								/>
+							</label>
+							<label>
+								{form.intent === "sell" ? "Asking price" : "Budget"}
+								<input
+									value={form.budget}
+									onChange={(e) => setForm({ ...form, budget: e.target.value })}
+									placeholder="550,000"
+								/>
+							</label>
+						</div>
 						<label>
 							Notes
 							<textarea
 								rows={3}
 								value={form.notes}
 								onChange={(e) => setForm({ ...form, notes: e.target.value })}
-								placeholder="Timeline, budget, anything else"
+								placeholder="Anything else Maya should know"
 							/>
 						</label>
 						<div className="actions">
@@ -288,11 +383,76 @@ function Intake() {
 					</form>
 				) : (
 					<div className="parked">
-						<p className="eyebrow">Inquiry parked</p>
-						<p>{form.name || "Walk-in"} · {form.intent || "chat"}</p>
+						{!handedOff ? (
+							<>
+								<p className="eyebrow">Chatting directly</p>
+								<p className="lede">No form needed. Maya asks for what she needs in chat.</p>
+								<button type="button" className="ghost" onClick={() => setFormOpen(true)}>
+									Use the form instead
+								</button>
+							</>
+						) : (
+						<>
+						<p className="eyebrow">Handed to Maya</p>
+						<ul className="handoff">
+							<li>
+								<b>Name</b>
+								<span>{form.name.trim() || "Walk-in"}</span>
+							</li>
+							<li>
+								<b>Intent</b>
+								<span>{form.intent || "Not said yet"}</span>
+							</li>
+							{form.email.trim() && (
+								<li>
+									<b>Email</b>
+									<span>{form.email.trim()}</span>
+								</li>
+							)}
+							{form.phone.trim() && (
+								<li>
+									<b>Phone</b>
+									<span>{form.phone.trim()}</span>
+								</li>
+							)}
+							{form.neighborhood.trim() && (
+								<li>
+									<b>Area</b>
+									<span>{form.neighborhood.trim()}</span>
+								</li>
+							)}
+							{form.timeline.trim() && (
+								<li>
+									<b>Timeline</b>
+									<span>
+										{/^\d+$/.test(form.timeline.trim())
+											? `${form.timeline.trim()} months`
+											: form.timeline.trim()}
+									</span>
+								</li>
+							)}
+							{form.budget.trim() && (
+								<li>
+									<b>{form.intent === "sell" ? "Asking" : "Budget"}</b>
+									<span>
+										{parseBudget(form.budget) !== undefined
+											? formatUsd(parseBudget(form.budget))
+											: form.budget.trim()}
+									</span>
+								</li>
+							)}
+							{form.notes.trim() && (
+								<li>
+									<b>Notes</b>
+									<span>{form.notes.trim()}</span>
+								</li>
+							)}
+						</ul>
 						<button type="button" className="ghost" onClick={() => setFormOpen(true)}>
 							Edit form
 						</button>
+						</>
+						)}
 					</div>
 				)}
 			</section>
@@ -304,11 +464,36 @@ function Intake() {
 					</p>
 				)}
 				<div className="transcript" ref={scroller}>
-					{messages.length === 0 && (
-						<p className="empty">
-							Maya is at the desk. Send a note, or start from the form. She will not invent
-							times—only the board on the right is real.
+					<article className="bubble assistant">
+						<p className="who">Maya</p>
+						<p className="plain">
+							Hi, I'm Maya at the Northside desk. Are you thinking about buying or selling?
 						</p>
+					</article>
+					{messages.length === 0 && (
+						<>
+							<div className="scenarios" aria-label="Try a lead">
+								<p className="eyebrow">Or play a lead · one click</p>
+								<ul>
+									{SCENARIOS.map((scenario) => (
+										<li key={scenario.label}>
+											<button
+												type="button"
+												className="scenario"
+												disabled={status === "streaming" || status === "submitted"}
+												onClick={() => {
+													setFormOpen(false);
+													void sendMessage({ text: scenario.text });
+												}}
+											>
+												<b>{scenario.label}</b>
+												<span>{scenario.shows}</span>
+											</button>
+										</li>
+									))}
+								</ul>
+							</div>
+						</>
 					)}
 					{messages.map((message) => {
 						const text = messageText(message);
@@ -338,9 +523,6 @@ function Intake() {
 							</article>
 						);
 					})}
-					{status === "streaming" || status === "submitted" ? (
-						<p className="typing">Maya is writing…</p>
-					) : null}
 				</div>
 				<form className="composer" onSubmit={onSendChat}>
 					<input
@@ -354,15 +536,26 @@ function Intake() {
 						Send
 					</button>
 				</form>
-				<button type="button" className="text-link" onClick={() => void onClearChat()}>
-					Clear chat and ticket
-				</button>
+				<div className="chat-foot">
+					{status === "streaming" || status === "submitted" ? (
+						<p className="typing" role="status">
+							Maya is writing
+						</p>
+					) : (
+						<span />
+					)}
+					<button type="button" className="text-link" onClick={() => void onClearChat()}>
+						Clear chat and ticket
+					</button>
+				</div>
 			</section>
 
 			<aside className="ticket" aria-label="Showing ticket">
 				<div className="punch" aria-hidden="true" />
 				<p className="eyebrow">Showing ticket</p>
-				<p className={`stamp ${lead.status}`}>{lead.status}</p>
+				<p key={lead.status} className={`stamp ${lead.status}`}>
+					{lead.status}
+				</p>
 				<dl>
 					<div>
 						<dt>Name</dt>
@@ -370,7 +563,11 @@ function Intake() {
 					</div>
 					<div>
 						<dt>Reach</dt>
-						<TicketValue value={lead.profile.email || lead.profile.phone || "—"} />
+						<TicketValue
+							value={
+								[lead.profile.email, lead.profile.phone].filter(Boolean).join(" · ") || "—"
+							}
+						/>
 					</div>
 					<div>
 						<dt>Intent</dt>
@@ -378,7 +575,9 @@ function Intake() {
 					</div>
 					<div>
 						<dt>Area</dt>
-						<TicketValue value={lead.profile.neighborhood ?? "—"} />
+						<TicketValue
+							value={lead.profile.neighborhood ?? (lead.profile.areaOpen ? "Any — Austin metro" : "—")}
+						/>
 					</div>
 					<div>
 						<dt>Timeline</dt>
@@ -386,13 +585,21 @@ function Intake() {
 							value={
 								lead.profile.timelineMonths !== undefined
 									? `${lead.profile.timelineMonths} mo`
-									: "—"
+									: lead.profile.timelineOpen
+										? "Flexible"
+										: "—"
 							}
 						/>
 					</div>
 					<div>
 						<dt>Budget / list</dt>
-						<TicketValue value={formatUsd(lead.profile.budgetUsd)} />
+						<TicketValue
+							value={
+								lead.profile.budgetUsd === undefined && lead.profile.budgetOpen
+									? "Open — confirm on consult"
+									: formatUsd(lead.profile.budgetUsd)
+							}
+						/>
 					</div>
 					<div>
 						<dt>Financing</dt>
@@ -413,6 +620,17 @@ function Intake() {
 						</div>
 					)}
 				</dl>
+				{(lead.callbackRequested || lead.agentAlert) && (
+					<p className="alert" role="status">
+						<b>For the agent:</b>{" "}
+						{[
+							lead.callbackRequested && "callback requested",
+							lead.agentAlert !== "asked for a person" && lead.agentAlert,
+						]
+							.filter(Boolean)
+							.join(" · ")}
+					</p>
+				)}
 				{lead.status === "booked" && lead.booking && bookingLabel && (
 					<div className="confirm">
 						<p>Locked: {bookingLabel}</p>
@@ -511,7 +729,7 @@ export default function App() {
 							type="button"
 							className="ghost"
 							onClick={() => {
-								sessionStorage.removeItem(SESSION_KEY);
+								forgetSession();
 								window.location.href = "/";
 							}}
 						>

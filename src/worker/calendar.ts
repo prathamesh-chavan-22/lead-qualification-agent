@@ -139,6 +139,17 @@ export class OfficeCalendar extends Agent<Env, CalendarState> {
 	}
 
 	@callable()
+	async removeLead(input: { id: string }): Promise<{ ok: true }> {
+		if (this.state.leads.some((item) => item.id === input.id)) {
+			this.setState({
+				...this.state,
+				leads: this.state.leads.filter((item) => item.id !== input.id),
+			});
+		}
+		return { ok: true };
+	}
+
+	@callable()
 	async bookSlot(input: {
 		slotId: string;
 		leadName: string;
